@@ -1,5 +1,5 @@
 
-name: CastShuffle 2.0 Android Build
+name: CastShuffle 2.1 Test Build
 
 on:
   workflow_dispatch:
@@ -138,12 +138,28 @@ jobs:
           print("WebView-Schutz erfolgreich eingefügt.")
           PY
 
+      - name: Verify WebView fix
+        run: |
+          FILE="CastShuffle2/app/src/main/java/de/example/castshuffle/MainActivity.kt"
+          grep -n "onRenderProcessGone" "$FILE"
+          grep -n "private fun createScanner" "$FILE"
+
+      - name: Rename app to CastShuffle 2.1 Test
+        run: |
+          MANIFEST="CastShuffle2/app/src/main/AndroidManifest.xml"
+          sed -i 's/android:label="[^"]*"/android:label="CastShuffle 2.1 Test"/' "$MANIFEST"
+
       - name: Build Android APK
         run: gradle -p CastShuffle2 assembleDebug
+
+      - name: Set APK version and name
+        run: |
+          APK="CastShuffle2/app/build/outputs/apk/debug/app-debug.apk"
+          cp "$APK" CastShuffle-2.1-TEST.apk
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: CastShuffle-2.0-APK
-          path: CastShuffle2/app/build/outputs/apk/debug/app-debug.apk
+          name: CastShuffle-2.1-TEST-APK
+          path: CastShuffle-2.1-TEST.apk
           if-no-files-found: error
