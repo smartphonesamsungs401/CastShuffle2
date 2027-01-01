@@ -1,5 +1,5 @@
 
-name: CastShuffle 2.1 Test Build
+name: CastShuffle 2.2 Diagnose Build
 
 on:
   workflow_dispatch:
@@ -47,6 +47,8 @@ jobs:
                   targetCompatibility = JavaVersion.VERSION_17
               }
           """
+              if marker not in content:
+                  raise SystemExit("Android-Block nicht gefunden.")
               content = content.replace(marker, marker + addition, 1)
               build.write_text(content)
 
@@ -59,16 +61,17 @@ jobs:
           )
 
           if "override fun onSessionSuspended" not in code:
-              code = code.replace(
-                  "override fun onSessionResumeFailed(session: CastSession, error: Int) { status.text = \"Wiederverbindung fehlgeschlagen\" }",
-                  "override fun onSessionResumeFailed(session: CastSession, error: Int) { status.text = \"Wiederverbindung fehlgeschlagen\" }\n        override fun onSessionSuspended(session: CastSession, reason: Int) {}"
-              )
+              old = 'override fun onSessionResumeFailed(session: CastSession, error: Int) { status.text = "Wiederverbindung fehlgeschlagen" }'
+              new = old + '\n        override fun onSessionSuspended(session: CastSession, reason: Int) {}'
+              if old not in code:
+                  raise SystemExit("Cast-Listener nicht gefunden.")
+              code = code.replace(old, new, 1)
 
           source.write_text(code)
-          print("Java und Cast-Kompatibilität korrigiert.")
+          print("Java- und Cast-Kompatibilität korrigiert.")
           PY
 
-      - name: Fix WebView crash handling
+      - name: Install diagnostic WebView
         run: |
           python3 - <<'PY'
           from pathlib import Path
@@ -76,16 +79,16 @@ jobs:
           p = Path("CastShuffle2/app/src/main/java/de/example/castshuffle/MainActivity.kt")
           s = p.read_text(encoding="utf-8")
 
+          # WebView-Erzeugung aus onCreate entfernen
           start_marker = "        scanner = WebView(this).apply {"
           end_marker = "        try {\n            castContext = CastContext.getSharedInstance(this)"
 
-          if start_marker not in s or end_marker not in s:
-              raise SystemExit("WebView-Code nicht gefunden – Datei unverändert.")
+          if start_marker in s:
+              start = s.index(start_marker)
+              end = s.index(end_marker, start)
+              s = s[:start] + s[end:]
 
-          start = s.index(start_marker)
-          end = s.index(end_marker, start)
-          s = s[:start] + "        scanner = createScanner()\n" + s[end:]
-
+          # Scanner künftig erst bei Bedarf erzeugen
           helper = '''
               @SuppressLint("SetJavaScriptEnabled")
               private fun createScanner(): WebView {
@@ -93,6 +96,7 @@ jobs:
                       settings.javaScriptEnabled = true
                       settings.domStorageEnabled = true
                       settings.mediaPlaybackRequiresUserGesture = false
+
                       webViewClient = object : WebViewClient() {
                           override fun onPageFinished(view: WebView, url: String) {
                               if (scanning && pendingPageUrl == url) {
@@ -100,6 +104,16 @@ jobs:
                                   val task = Runnable { collectFromCurrentPage() }
                                   scanTimeout = task
                                   handler.postDelayed(task, 4500)
+                              }
+                          }
+
+                          override fun onReceivedError(
+                              view: WebView,
+                              request: android.webkit.WebResourceRequest,
+                              error: android.webkit.WebResourceError
+                          ) {
+                              if (request.isForMainFrame) {
+                                  status.text = "Ladefehler: ${error.description}"
                               }
                           }
 
@@ -116,9 +130,9 @@ jobs:
                               if (!isFinishing && !isDestroyed) {
                                   scanner = createScanner()
                                   status.text = if (detail.didCrash()) {
-                                      "Webseiten-Scanner abgestürzt. Bitte Scan erneut starten."
+                                      "DIAGNOSE: WebView-Prozess ist abgestürzt."
                                   } else {
-                                      "Webseiten-Scanner wurde beendet. Bitte Scan erneut starten."
+                                      "DIAGNOSE: WebView-Prozess wurde beendet."
                                   }
                               }
                               return true
@@ -130,36 +144,101 @@ jobs:
           '''
 
           marker = "    private fun buildUi()"
-          if marker not in s:
-              raise SystemExit("Einfügepunkt nicht gefunden.")
+          if "private fun createScanner()" not in s:
+              if marker not in s:
+                  raise SystemExit("Einfügepunkt für Scanner nicht gefunden.")
+              s = s.replace(marker, helper + marker, 1)
 
-          s = s.replace(marker, helper + marker, 1)
+          # StartScan mit Fehleranzeige absichern
+          a = s.index("    private fun startScan() {")
+          b = s.index("    private fun scanNextSite() {", a)
+
+          new_start = '''
+              private fun startScan() {
+                  try {
+                      if (scanning) return
+
+                      sites = sitesInput.text?.toString().orEmpty().lines()
+                          .map { it.trim() }
+                          .filter { it.startsWith("https://", true) || it.startsWith("http://", true) }
+                          .distinct().toMutableList()
+
+                      if (sites.isEmpty()) {
+                          toast("Bitte mindestens eine vollständige Webseiten-URL eintragen.")
+                          return
+                      }
+
+                      if (!::scanner.isInitialized) {
+                          status.text = "DIAGNOSE: Erzeuge WebView ..."
+                          scanner = createScanner()
+                      }
+
+                      mediaUrls.clear()
+                      scanIndex = 0
+                      scanning = true
+                      playing = false
+                      status.text = "DIAGNOSE: Scanner gestartet. ${sites.size} Webseite(n)."
+                      scanNextSite()
+
+                  } catch (e: Exception) {
+                      scanning = false
+                      status.text = "DIAGNOSE Startfehler: ${e.javaClass.simpleName}: ${e.message}"
+                  } catch (e: LinkageError) {
+                      scanning = false
+                      status.text = "DIAGNOSE Systemfehler: ${e.message}"
+                  }
+              }
+
+          '''
+
+          s = s[:a] + new_start + s[b:]
+
+          # Fehler beim Laden einer Seite abfangen
+          old = "        scanner.loadUrl(url)"
+          new = '''        try {
+                      if (!::scanner.isInitialized) scanner = createScanner()
+                      scanner.loadUrl(url)
+                  } catch (e: Exception) {
+                      scanning = false
+                      pendingPageUrl = null
+                      status.text = "DIAGNOSE Ladefehler: ${e.javaClass.simpleName}: ${e.message}"
+                  }'''
+          if old not in s:
+              raise SystemExit("Aufruf scanner.loadUrl nicht gefunden.")
+          s = s.replace(old, new, 1)
+
+          # WebView nur zerstören, wenn sie erzeugt wurde
+          s = s.replace(
+              "        scanner.destroy()",
+              "        if (::scanner.isInitialized) scanner.destroy()"
+          )
+
           p.write_text(s, encoding="utf-8")
-          print("WebView-Schutz erfolgreich eingefügt.")
+          print("Diagnose-WebView wurde eingebaut.")
           PY
 
-      - name: Verify WebView fix
+      - name: Verify diagnostic code
         run: |
           FILE="CastShuffle2/app/src/main/java/de/example/castshuffle/MainActivity.kt"
-          grep -n "onRenderProcessGone" "$FILE"
           grep -n "private fun createScanner" "$FILE"
+          grep -n "DIAGNOSE" "$FILE"
+          grep -n "onRenderProcessGone" "$FILE"
 
-      - name: Rename app to CastShuffle 2.1 Test
+      - name: Rename app
         run: |
           MANIFEST="CastShuffle2/app/src/main/AndroidManifest.xml"
-          sed -i 's/android:label="[^"]*"/android:label="CastShuffle 2.1 Test"/' "$MANIFEST"
+          sed -i 's/android:label="[^"]*"/android:label="CastShuffle 2.2 Diagnose"/' "$MANIFEST"
 
       - name: Build Android APK
         run: gradle -p CastShuffle2 assembleDebug
 
-      - name: Set APK version and name
+      - name: Name APK
         run: |
-          APK="CastShuffle2/app/build/outputs/apk/debug/app-debug.apk"
-          cp "$APK" CastShuffle-2.1-TEST.apk
+          cp CastShuffle2/app/build/outputs/apk/debug/app-debug.apk CastShuffle-2.2-DIAGNOSE.apk
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: CastShuffle-2.1-TEST-APK
-          path: CastShuffle-2.1-TEST.apk
+          name: CastShuffle-2.2-DIAGNOSE-APK
+          path: CastShuffle-2.2-DIAGNOSE.apk
           if-no-files-found: error
