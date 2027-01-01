@@ -32,25 +32,43 @@ jobs:
       - name: Extract project ZIP
         run: unzip -o CastShuffle-2.0-Android-Studio.zip -d .
 
-      - name: Fix Java 17 compatibility
+
+      - name: Fix Java and Cast compatibility
         run: |
           python3 - <<'PY'
           from pathlib import Path
 
-          path = Path("CastShuffle2/app/build.gradle.kts")
-          content = path.read_text()
-
+          build = Path("CastShuffle2/app/build.gradle.kts")
+          content = build.read_text()
           marker = "android {\n"
-          addition = """    compileOptions {
-                sourceCompatibility = JavaVersion.VERSION_17
-                targetCompatibility = JavaVersion.VERSION_17
-            }
-          """
 
           if "sourceCompatibility = JavaVersion.VERSION_17" not in content:
+              addition = """    compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+          """
               content = content.replace(marker, marker + addition, 1)
-              path.write_text(content)
+              build.write_text(content)
+
+          source = Path("CastShuffle2/app/src/main/java/de/example/castshuffle/MainActivity.kt")
+          code = source.read_text()
+
+          code = code.replace(
+              "com.google.android.gms.cast.framework.media.widget.CastButtonFactory",
+              "com.google.android.gms.cast.framework.CastButtonFactory"
+          )
+
+          if "override fun onSessionSuspended" not in code:
+              code = code.replace(
+                  "override fun onSessionResumeFailed(session: CastSession, error: Int) { status.text = \"Wiederverbindung fehlgeschlagen\" }",
+                  "override fun onSessionResumeFailed(session: CastSession, error: Int) { status.text = \"Wiederverbindung fehlgeschlagen\" }\n        override fun onSessionSuspended(session: CastSession, reason: Int) {}"
+              )
+
+          source.write_text(code)
+          print("Java und Cast-Kompatibilität korrigiert.")
           PY
+
 
       - name: Build Android APK
         run: gradle -p CastShuffle2 assembleDebug
