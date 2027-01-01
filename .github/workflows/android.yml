@@ -38,6 +38,78 @@ jobs:
           python3 - <<'PY'
           from pathlib import Path
 
+
+      - name: Fix WebView crash handling
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+
+          p = Path("CastShuffle2/app/src/main/java/de/example/castshuffle/MainActivity.kt")
+          s = p.read_text(encoding="utf-8")
+
+          start_marker = "        scanner = WebView(this).apply {"
+          end_marker = "        try {\n            castContext = CastContext.getSharedInstance(this)"
+
+          if start_marker not in s or end_marker not in s:
+              raise SystemExit("WebView-Code nicht gefunden – Datei unverändert.")
+
+          start = s.index(start_marker)
+          end = s.index(end_marker, start)
+          s = s[:start] + "        scanner = createScanner()\n" + s[end:]
+
+          helper = '''
+              @SuppressLint("SetJavaScriptEnabled")
+              private fun createScanner(): WebView {
+                  return WebView(this).apply {
+                      settings.javaScriptEnabled = true
+                      settings.domStorageEnabled = true
+                      settings.mediaPlaybackRequiresUserGesture = false
+                      webViewClient = object : WebViewClient() {
+                          override fun onPageFinished(view: WebView, url: String) {
+                              if (scanning && pendingPageUrl == url) {
+                                  scanTimeout?.let { handler.removeCallbacks(it) }
+                                  val task = Runnable { collectFromCurrentPage() }
+                                  scanTimeout = task
+                                  handler.postDelayed(task, 4500)
+                              }
+                          }
+
+                          override fun onRenderProcessGone(
+                              view: WebView,
+                              detail: android.webkit.RenderProcessGoneDetail
+                          ): Boolean {
+                              scanTimeout?.let { handler.removeCallbacks(it) }
+                              scanTimeout = null
+                              pendingPageUrl = null
+                              scanning = false
+                              view.destroy()
+
+                              if (!isFinishing && !isDestroyed) {
+                                  scanner = createScanner()
+                                  status.text = if (detail.didCrash()) {
+                                      "Webseiten-Scanner abgestürzt. Bitte Scan erneut starten."
+                                  } else {
+                                      "Webseiten-Scanner wurde beendet. Bitte Scan erneut starten."
+                                  }
+                              }
+                              return true
+                          }
+                      }
+                  }
+              }
+
+          '''
+
+          marker = "    private fun buildUi()"
+          if marker not in s:
+              raise SystemExit("Einfügepunkt nicht gefunden.")
+
+          s = s.replace(marker, helper + marker, 1)
+          p.write_text(s, encoding="utf-8")
+          print("WebView-Schutz erfolgreich eingefügt.")
+          PY
+
+          
           build = Path("CastShuffle2/app/build.gradle.kts")
           content = build.read_text()
           marker = "android {\n"
